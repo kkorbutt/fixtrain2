@@ -1,0 +1,38 @@
+# compilled files
+build/
+*.o
+*.so
+*.a
+*.out
+simulator
+client_bot
+
+# data and log (no commit)
+data/
+log/
+client_data/
+client_log/
+*.log
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# temperary files
+*.tmp
+*.bak
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+
+# secret (never commit)
+*.key
+*.pem
+*.p12
+.env
+secrets/
