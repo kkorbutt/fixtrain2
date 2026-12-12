@@ -13,7 +13,7 @@ log/
 client_data/
 client_log/
 *.log
-
+echo ".opencode.json"
 # IDE
 .vscode/
 .idea/

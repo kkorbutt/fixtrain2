@@ -1,6 +1,6 @@
 # FIX Trading System
 
-trading bot FIX 4.4 QuickFIX.
+trading bot FIX 4.4 QuickFIX. Pasha lubit arbitrage
 
 ## components
 
