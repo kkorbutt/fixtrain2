@@ -13,6 +13,9 @@ trading bot FIX 4.4 QuickFIX. Pasha lubit arbitrage
 - g++ 7+
 - CMake 3.10+
 - libquickfix-dev
+- ollama
+- ntpro FIX
+- svobodniy duh
 
 ## installing dependencies
 
