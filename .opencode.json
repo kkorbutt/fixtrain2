@@ -1,0 +1,18 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "name": "ollama",
+    "model": "qwen2.5-coder:14"
+  },
+  "instructions": "Ты — эксперт по C++ и протоколу FIX 4.4. Помогаешь разрабатывать торговую систему на базе QuickFIX. Отвечай на русском языке. При написании кода учитывай совместимость с QuickFIX из apt (старая версия с throw(...) в сигнатурах).",
+  "context": {
+    "files": [
+      "src/**/*.cpp",
+      "src/**/*.h",
+      "CMakeLists.txt",
+      "config/*.cfg",
+      "spec/FIX44.xml",
+      "docs/**/*.md"
+    ]
+  }
+}

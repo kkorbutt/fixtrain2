@@ -4,8 +4,8 @@ build/
 *.so
 *.a
 *.out
-simulator
-client_bot
+/simulator
+/client_bot
 
 # data and log (no commit)
 data/
