@@ -15,6 +15,7 @@ trading bot FIX 4.4 QuickFIX. Pasha lubit arbitrage
 - libquickfix-dev
 - ollama
 - ntpro FIX
+- git
 - svobodniy duh
 
 ## installing dependencies
