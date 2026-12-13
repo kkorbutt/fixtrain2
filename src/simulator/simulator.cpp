@@ -699,7 +699,7 @@ private:
 class Simulator : public FIX::Application {
 public:
     Simulator()
-        : cnyByn_("CNY/BYN", 0.45500, 0.0001, 0.0004,
+        : cnyByn_("CNY/BYN", 0.45500, 0.0001, 0.0050,
                   BOOK_DEPTH, 100000, 2000000, 1000, 4, 1001),
           rubByn_("RUB/BYN", 0.03650, 0.00001, 0.00004,
                   BOOK_DEPTH, 1000000, 20000000, 10000, 5, 2002),
@@ -1495,16 +1495,24 @@ private:
     // Обработка запроса отмены.
     // Поиск строго по OrigClOrdID, как требует FIX-логика отмены.
     // ============================================================
+        // ============================================================
+    // Обработка запроса отмены.
+    // ============================================================
     void handleOrderCancelRequest(const FIX::Message& msg, const FIX::SessionID& sid) {
         FIX::OrigClOrdID origClOrdId;
         FIX::ClOrdID clOrdId;
         FIX::Symbol symbol;
         FIX::Side side;
 
-        msg.getField(origClOrdId);
-        msg.getField(clOrdId);
-        msg.getField(symbol);
-        msg.getField(side);
+        // Если каких-то полей нет, перехватываем исключение, чтобы не ронять сессию
+        try {
+            msg.getField(origClOrdId);
+            msg.getField(clOrdId);
+            msg.getField(symbol);
+            msg.getField(side);
+        } catch (...) {
+            return; // Игнорируем некорректные запросы
+        }
 
         const string origId = origClOrdId.getString();
         ActiveOrder order;
@@ -1513,8 +1521,7 @@ private:
         {
             lock_guard<mutex> lock(ordersMutex_);
             map<string, ActiveOrder>::iterator it = activeOrders_.find(origId);
-            if (it != activeOrders_.end() &&
-                it->second.state == ActiveOrder::ACTIVE) {
+            if (it != activeOrders_.end() && it->second.state == ActiveOrder::ACTIVE) {
                 order = it->second;
                 it->second.state = ActiveOrder::CANCELED;
                 it->second.updated = chrono::steady_clock::now();
@@ -1526,8 +1533,8 @@ private:
             try {
                 FIX44::ExecutionReport report;
                 report.set(FIX::OrderID("ORD_CXL_" + origId));
-                report.set(clOrdId);
-                report.set(FIX::OrigClOrdID(origId));
+                report.set(clOrdId); // Новый ClOrdID из запроса на отмену
+                report.set(FIX::OrigClOrdID(origId)); // Оригинальный ClOrdID, который ищет клиент
                 report.set(FIX::ExecID("CXL_EXEC_" + to_string(++execCounter_)));
                 report.set(FIX::ExecType(FIX::ExecType_CANCELED));
                 report.set(FIX::OrdStatus(FIX::OrdStatus_CANCELED));
@@ -1540,7 +1547,7 @@ private:
 
                 FIX::Session::sendToTarget(report, sid);
             } catch (...) {
-                // Silent mode: ошибки не выводятся в консоль.
+                // Игнорируем ошибки отправки
             }
         } else {
             try {
@@ -1552,17 +1559,16 @@ private:
                     FIX::CxlRejResponseTo(FIX::CxlRejResponseTo_ORDER_CANCEL_REQUEST));
 
                 reject.set(FIX::CxlRejReason(FIX::CxlRejReason_UNKNOWN_ORDER));
-                reject.set(FIX::Text("Order not found"));
+                reject.set(FIX::Text("Order not found or already filled"));
 
                 FIX::Session::sendToTarget(reject, sid);
             } catch (...) {
-                // Silent mode: ошибки не выводятся в консоль.
+                // Игнорируем ошибки отправки
             }
         }
 
         renderConsole();
     }
-
     // ============================================================
     // Отправка отчёта об исполнении
     // ============================================================

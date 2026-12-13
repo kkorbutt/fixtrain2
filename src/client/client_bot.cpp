@@ -27,21 +27,10 @@
 
 using namespace std;
 
-// ============================================================
-// Настройки скорости работы и обновления экрана.
-// Все значения заданы в миллисекундах. При необходимости их можно
-// переопределить при сборке, например:
-//   cmake -DCMAKE_CXX_FLAGS="-DBOT_RENDER_INTERVAL_MS=100"
-// ============================================================
-
-// Скорость обновления экрана: как часто перерисовывается статус бота.
 #ifndef BOT_RENDER_INTERVAL_MS
 #define BOT_RENDER_INTERVAL_MS 250
 #endif
 
-// Скорость работы основного цикла: опрос клавиатуры и проверка
-// необходимости перерисовки. Меньше значение — быстрее реакция
-// на нажатия q и p.
 #ifndef BOT_LOOP_INTERVAL_MS
 #define BOT_LOOP_INTERVAL_MS 50
 #endif
@@ -57,9 +46,6 @@ void handleStopSignal(int) {
     g_stopRequested = 1;
 }
 
-// ============================================================
-// Неблокирующий ввод с клавиатуры (Linux)
-// ============================================================
 bool kbhit() {
     struct timeval tv = { 0L, 0L };
     fd_set fds;
@@ -68,8 +54,6 @@ bool kbhit() {
     return select(STDIN_FILENO + 1, &fds, NULL, NULL, &tv) > 0;
 }
 
-// Чтение одного символа напрямую из stdin, минуя буфер stdio:
-// иначе нажатие может «застрять» в буфере и не сработать.
 int getch() {
     unsigned char ch = 0;
     const ssize_t bytesRead = ::read(STDIN_FILENO, &ch, 1);
@@ -79,20 +63,16 @@ int getch() {
     return static_cast<int>(ch);
 }
 
-// Терминал переводится в неканонический режим на всё время работы,
-// чтобы одиночные нажатия q и p срабатывали без Enter.
 class TerminalRawMode {
 public:
     TerminalRawMode() : active_(false) {
         if (tcgetattr(STDIN_FILENO, &original_) != 0) {
             return;
         }
-
         struct termios raw = original_;
         raw.c_lflag &= ~(ICANON | ECHO);
         raw.c_cc[VMIN] = 1;
         raw.c_cc[VTIME] = 0;
-
         if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0) {
             active_ = true;
         }
@@ -107,7 +87,6 @@ public:
 private:
     TerminalRawMode(const TerminalRawMode&) = delete;
     TerminalRawMode& operator=(const TerminalRawMode&) = delete;
-
     struct termios original_;
     bool active_;
 };
@@ -123,19 +102,12 @@ const char* const COLOR_BOLD   = "\033[1m";
 
 const double ARBITRAGE_THRESHOLD = 0.0001;
 const double ORDER_QUANTITY = 1000000.0;
-
-// Шаг цены CNY/BYN: 1 пункт = 0.0001 BYN. На эту величину наша
-// заявка на продажу должна быть лучше лучшего чужого предложения.
 const double CNY_BYN_POINT = 0.0001;
 
-// Приведение цены к шагу. Убирает погрешность double, из-за которой
-// 0.4553 - 0.0001 может превратиться в 0.4551999999999999.
 double roundToPoint(double price) {
     return round(price / CNY_BYN_POINT) * CNY_BYN_POINT;
 }
 
-// Сравнение цен с точностью до половины пункта. Цены CNY/BYN кратны
-// пункту, поэтому такой допуск надёжно убирает погрешность double.
 bool samePrice(double lhs, double rhs) {
     return fabs(lhs - rhs) < CNY_BYN_POINT / 2.0;
 }
@@ -152,7 +124,6 @@ string formatQuantity(double quantity) {
     return out.str();
 }
 
-// Количество UTF-8 символов (нужно для ровных колонок: setw считает байты).
 size_t utf8Length(const string& text) {
     size_t length = 0;
     for (size_t i = 0; i < text.size(); ++i) {
@@ -183,45 +154,26 @@ string padLeft(const string& text, size_t width) {
 
 } // namespace
 
-// ============================================================
-// Состояние лучших цен по инструменту
-// ============================================================
 struct MarketState {
     double bestBid = 0.0;
     double bestAsk = 0.0;
     bool   isValid = false;
 };
 
-// ============================================================
-// Автоматический арбитражный робот
-// ============================================================
 class ArbitrageBot : public FIX::Application {
 public:
     ArbitrageBot() : running_(true), autoTradingEnabled_(true) {}
 
-    bool isRunning() const {
-        return running_.load();
-    }
+    bool isRunning() const { return running_.load(); }
+    void stop() { running_ = false; }
+    void toggleAutoTrading() { autoTradingEnabled_ = !autoTradingEnabled_.load(); }
 
-    void stop() {
-        running_ = false;
-    }
-
-    void toggleAutoTrading() {
-        autoTradingEnabled_ = !autoTradingEnabled_.load();
-    }
-
-    // Единственное место вывода в терминал.
     void displayStatus();
 
-    // ============================================================
-    // Колбэки FIX::Application
-    // ============================================================
     void onCreate(const FIX::SessionID&) override {}
 
     void onLogon(const FIX::SessionID& sessionID) override {
         currentSessionID_ = sessionID;
-
         {
             lock_guard<mutex> lock(stateMutex_);
             resetMarketDataLocked();
@@ -231,7 +183,6 @@ public:
             lastEventProfit_ = false;
             lastEventError_ = false;
         }
-
         subscribeToMarketData();
     }
 
@@ -279,15 +230,11 @@ public:
     void toAdmin(FIX::Message&, const FIX::SessionID&) override {}
 
 private:
-    // ============================================================
-    // Подписка на три инструмента одним MarketDataRequest
-    // ============================================================
     void subscribeToMarketData() {
         try {
             FIX44::MarketDataRequest request(
                 FIX::MDReqID("ARB_MD_REQ"),
-                FIX::SubscriptionRequestType(
-                    FIX::SubscriptionRequestType_SNAPSHOT_PLUS_UPDATES),
+                FIX::SubscriptionRequestType(FIX::SubscriptionRequestType_SNAPSHOT_PLUS_UPDATES),
                 FIX::MarketDepth(0));
 
             FIX44::MarketDataRequest::NoMDEntryTypes bidGroup;
@@ -314,9 +261,6 @@ private:
         }
     }
 
-    // ============================================================
-    // Разбор рыночных данных по трём инструментам
-    // ============================================================
     void parseMarketData(const FIX::Message& msg) {
         FIX::Symbol symbol;
         msg.getField(symbol);
@@ -354,56 +298,34 @@ private:
         {
             lock_guard<mutex> lock(stateMutex_);
             MarketState* state = stateForSymbol(symbol.getString());
-            if (state == NULL) {
-                return;
-            }
+            if (state == NULL) return;
 
-            if (bid > 0.0) {
-                state->bestBid = bid;
-            }
-            if (ask > 0.0) {
-                state->bestAsk = ask;
-            }
+            if (bid > 0.0) state->bestBid = bid;
+            if (ask > 0.0) state->bestAsk = ask;
             state->isValid = (state->bestBid > 0.0 && state->bestAsk > 0.0);
         }
 
-        // Арбитраж проверяем только после обновления CNY/BYN: именно по
-        // этому инструменту выставляется заявка, поэтому решение должно
-        // приниматься по его самому свежему стакану. Иначе одно и то же
-        // событие рынка проверялось бы трижды — по одному разу на символ.
         if (symbol.getString() == "CNY/BYN") {
             evaluateArbitrage();
         }
     }
 
-    // ============================================================
-    // Разбор исполнения и фиксация прибыли
-    // ============================================================
     void parseExecutionReport(const FIX::Message& msg) {
         FIX::ExecType execType;
         msg.getField(execType);
 
-        bool isFill = (execType == FIX::ExecType_FILL) ||
-                      (execType == FIX::ExecType_TRADE);
+        bool isFill = (execType == FIX::ExecType_FILL) || (execType == FIX::ExecType_TRADE);
         bool isRejected = (execType == FIX::ExecType_REJECTED);
         bool isCanceled = (execType == FIX::ExecType_CANCELED);
 
-        // OrdStatus — более надёжный признак терминального состояния:
-        // некоторые серверы присылают ExecType=NEW вместе с OrdStatus.
         if (msg.isSetField(FIX::FIELD::OrdStatus)) {
             FIX::OrdStatus ordStatus;
             msg.getField(ordStatus);
-            if (ordStatus == FIX::OrdStatus_FILLED) {
-                isFill = true;
-            } else if (ordStatus == FIX::OrdStatus_CANCELED) {
-                isCanceled = true;
-            } else if (ordStatus == FIX::OrdStatus_REJECTED) {
-                isRejected = true;
-            }
+            if (ordStatus == FIX::OrdStatus_FILLED) isFill = true;
+            else if (ordStatus == FIX::OrdStatus_CANCELED) isCanceled = true;
+            else if (ordStatus == FIX::OrdStatus_REJECTED) isRejected = true;
         }
 
-        // Остаток по заявке. Если он больше нуля, исполнение частичное:
-        // заявка продолжает работать и остаётся единственной активной.
         double leavesQty = 0.0;
         bool hasLeavesQty = false;
         if (msg.isSetField(FIX::FIELD::LeavesQty)) {
@@ -413,54 +335,46 @@ private:
             hasLeavesQty = true;
         }
 
-        string targetClOrdID;
+        // === ИСПРАВЛЕНИЕ 1: Надёжное сопоставление ордеров ===
+        string msgClOrdID = "";
+        string msgOrigClOrdID = "";
+
+        if (msg.isSetField(FIX::FIELD::ClOrdID)) {
+            FIX::ClOrdID clOrdID;
+            msg.getField(clOrdID);
+            msgClOrdID = clOrdID.getString();
+        }
         if (msg.isSetField(FIX::FIELD::OrigClOrdID)) {
             FIX::OrigClOrdID origClOrdID;
             msg.getField(origClOrdID);
-            targetClOrdID = origClOrdID.getString();
-        } else if (msg.isSetField(FIX::FIELD::ClOrdID)) {
-            FIX::ClOrdID clOrdID;
-            msg.getField(clOrdID);
-            targetClOrdID = clOrdID.getString();
+            msgOrigClOrdID = origClOrdID.getString();
         }
 
-        if (targetClOrdID.empty()) {
-            return;
-        }
-
-        // Замена выставляется уже после выхода из-под блокировки,
-        // чтобы не держать stateMutex_ во время отправки FIX-сообщения.
         string replaceClOrdID;
         double replacePrice = 0.0;
         double replaceQty = 0.0;
 
         {
             lock_guard<mutex> lock(stateMutex_);
-            if (activeClOrdID.empty() || targetClOrdID != activeClOrdID) {
+            
+            // Проверяем, относится ли сообщение к нашему активному ордеру
+            bool isOurOrder = !activeClOrdID.empty() && 
+                              (msgClOrdID == activeClOrdID || msgOrigClOrdID == activeClOrdID);
+
+            if (!isOurOrder) {
                 return;
             }
 
             if (isFill) {
-                // Частичное исполнение: активная заявка не снимается,
-                // иначе бот выставит вторую и стакан начнёт заполняться.
                 if (hasLeavesQty && leavesQty > 0.0) {
                     activeOrderQty = leavesQty;
-                    // Заявка исполнена частично, поэтому перестановка
-                    // (если она была запрошена) должна быть отменена:
-                    // отменять нужно уже изменившийся остаток.
                     clearRepriceLocked();
-
-                    ostringstream event;
-                    event << "[PARTIAL] Заявка исполнена частично, остаток: "
-                          << formatQuantity(leavesQty) << " CNY/BYN";
-                    lastEvent_ = event.str();
+                    lastEvent_ = "[PARTIAL] Заявка исполнена частично, остаток: " + formatQuantity(leavesQty) + " CNY/BYN";
                     lastEventProfit_ = false;
                     lastEventError_ = false;
                     return;
                 }
 
-                // Синтетическая покупка зафиксирована в момент входа,
-                // а цена продажи берётся из отчёта об исполнении.
                 const double syntheticBuyPrice = activeSyntheticAsk;
                 double directSellPrice = activeOrderPrice;
                 if (msg.isSetField(FIX::FIELD::LastPx)) {
@@ -480,32 +394,19 @@ private:
                 lastEventProfit_ = true;
                 lastEventError_ = false;
                 clearActiveOrderLocked();
-
-                // Заявка исполнена — арбитражная возможность отработана.
-                // Флаг эпизода остаётся выставленным, поэтому повторная
-                // заявка по тому же сигналу не появится: иначе на каждом
-                // тике рынка в стакан добавлялась бы новая заявка.
             } else if (isCanceled) {
                 if (repricePending_) {
-                    // Отмена — подтверждение перестановки. Новый ордер
-                    // выставляем только после подтверждения, иначе в
-                    // стакане на короткое время оказались бы две заявки.
-                    const double targetPrice = cnByn.isValid
-                        ? roundToPoint(cnByn.bestAsk - CNY_BYN_POINT)
-                        : 0.0;
-                    const double quantity =
-                        (activeOrderQty > 0.0) ? activeOrderQty : ORDER_QUANTITY;
+                    const double targetPrice = cnByn.isValid ? roundToPoint(cnByn.bestAsk - CNY_BYN_POINT) : 0.0;
+                    const double quantity = (activeOrderQty > 0.0) ? activeOrderQty : ORDER_QUANTITY;
 
                     if (autoTradingEnabled_.load() && targetPrice > 0.0) {
-                        // Синтетическая покупка была зафиксирована при
-                        // входе и при перестановке не меняется.
                         const double syntheticBuyPrice = activeSyntheticAsk;
 
                         replaceClOrdID = "ARB_" + to_string(++orderCounter_);
                         replacePrice = targetPrice;
                         replaceQty = quantity;
 
-                        clearActiveOrderLocked();
+                        clearActiveOrderLocked(); // Сбрасывает repricePending_
 
                         activeClOrdID = replaceClOrdID;
                         activeSide = FIX::Side_SELL;
@@ -517,18 +418,15 @@ private:
 
                         ostringstream event;
                         event << fixed << setprecision(4)
-                              << "[REPRICE] Заявка переставлена: SELL "
-                              << formatQuantity(replaceQty)
-                              << " CNY/BYN @ " << replacePrice;
+                              << "[REPRICE_OK] Отмена подтверждена. Выставляем SELL "
+                              << formatQuantity(replaceQty) << " CNY/BYN @ " << replacePrice;
                         lastEvent_ = event.str();
                         lastEventProfit_ = false;
                         lastEventError_ = false;
                     } else {
                         clearActiveOrderLocked();
                         resetArbitrageEpisodeLocked();
-                        lastEvent_ = autoTradingEnabled_.load()
-                            ? "Перестановка отменена: нет данных стакана"
-                            : "Перестановка отменена: автоторговля на паузе";
+                        lastEvent_ = autoTradingEnabled_.load() ? "Перестановка отменена: нет данных стакана" : "Перестановка отменена: автоторговля на паузе";
                         lastEventProfit_ = false;
                         lastEventError_ = true;
                     }
@@ -537,7 +435,6 @@ private:
                     lastEventProfit_ = false;
                     lastEventError_ = true;
                     clearActiveOrderLocked();
-                    // Рабочей заявки нет — разрешаем повторную попытку.
                     resetArbitrageEpisodeLocked();
                 }
             } else if (isRejected) {
@@ -545,7 +442,6 @@ private:
                 lastEventProfit_ = false;
                 lastEventError_ = true;
                 clearActiveOrderLocked();
-                // Рабочей заявки нет — разрешаем повторную попытку.
                 resetArbitrageEpisodeLocked();
             }
         }
@@ -556,30 +452,21 @@ private:
     }
 
     void parseOrderCancelReject(const FIX::Message& msg) {
-        if (!msg.isSetField(FIX::FIELD::OrigClOrdID)) {
-            return;
-        }
+        if (!msg.isSetField(FIX::FIELD::OrigClOrdID)) return;
 
         FIX::OrigClOrdID origClOrdID;
         msg.getField(origClOrdID);
 
         lock_guard<mutex> lock(stateMutex_);
-        if (origClOrdID.getString() != activeClOrdID) {
-            return;
-        }
+        if (origClOrdID.getString() != activeClOrdID) return;
 
-        lastEvent_ = repricePending_
-            ? "Отмена заявки для перестановки отклонена"
-            : "Отмена арбитражного ордера отклонена";
+        lastEvent_ = repricePending_ ? "Отмена заявки для перестановки отклонена" : "Отмена арбитражного ордера отклонена";
         lastEventProfit_ = false;
         lastEventError_ = true;
         clearActiveOrderLocked();
         resetArbitrageEpisodeLocked();
     }
 
-    // ============================================================
-    // Поиск арбитража, выставление и сопровождение заявки
-    // ============================================================
     void evaluateArbitrage() {
         string newClOrdID;
         double newOrderPrice = 0.0;
@@ -591,51 +478,41 @@ private:
         {
             lock_guard<mutex> lock(stateMutex_);
 
-            if (!autoTradingEnabled_.load()) {
-                return;
-            }
-            if (!cnByn.isValid) {
-                return;
-            }
+            if (!autoTradingEnabled_.load() || !cnByn.isValid) return;
 
             const double directCnyBynAsk = cnByn.bestAsk;
             const bool syntheticValid = rubByn.isValid && cnyRub.isValid;
-            const double syntheticCnyBynAsk = syntheticValid
-                ? cnyRub.bestAsk * rubByn.bestAsk
-                : 0.0;
-            const double arbitrageSpread = syntheticValid
-                ? directCnyBynAsk - syntheticCnyBynAsk
-                : 0.0;
-            const bool arbitrageFound = syntheticValid &&
-                (arbitrageSpread > ARBITRAGE_THRESHOLD);
+            const double syntheticCnyBynAsk = syntheticValid ? cnyRub.bestAsk * rubByn.bestAsk : 0.0;
+            const double arbitrageSpread = syntheticValid ? directCnyBynAsk - syntheticCnyBynAsk : 0.0;
+            const bool arbitrageFound = syntheticValid && (arbitrageSpread > ARBITRAGE_THRESHOLD);
 
-            // Арбитраж исчез — текущий эпизод завершён. Следующая
-            // возможность сможет выставить новую заявку.
             if (!arbitrageFound) {
                 resetArbitrageEpisodeLocked();
             }
 
-            // Сопровождение уже работающей заявки. Оно не зависит от
-            // текущего арбитражного спреда: пока заявка жива, её цена
-            // должна оставаться на 1 пункт лучше лучшего чужого ask.
             if (hasActiveSellOrderLocked()) {
-                const double targetPrice =
-                    roundToPoint(directCnyBynAsk - CNY_BYN_POINT);
+                const double targetPrice = roundToPoint(directCnyBynAsk - CNY_BYN_POINT);
 
-                // Переставляем заявку в двух случаях:
-                //  1) чужой ask опустился ниже нашей цены — перебиваем
-                //     его на 1 пункт;
-                //  2) рынок ушёл выше, и разрыв стал больше 1 пункта —
-                //     подтягиваем заявку, чтобы разрыв снова был 1 пункт.
-                if (targetPrice > 0.0 &&
-                    !samePrice(targetPrice, activeOrderPrice)) {
+                if (targetPrice > 0.0 && !samePrice(targetPrice, activeOrderPrice)) {
                     if (repricePending_) {
-                        // Отмена уже отправлена: уточняем цену новой
-                        // заявки по самому свежему стакану.
-                        repriceTargetPrice_ = targetPrice;
-                    } else {
+                        // === ИСПРАВЛЕНИЕ 2: Таймаут-защита от зависания ===
+                        auto now = chrono::steady_clock::now();
+                        if (now - repriceSentTime_ > chrono::milliseconds(2000)) {
+                            clearRepriceLocked(); // Сбрасываем флаг, чтобы на следующем тике отправить отмену снова
+                            lastEvent_ = "[TIMEOUT] Симулятор не ответил на отмену. Повторная попытка...";
+                            lastEventProfit_ = false;
+                            lastEventError_ = true;
+                            // Код провалится ниже и отправит новый запрос на отмену
+                        } else {
+                            repriceTargetPrice_ = targetPrice; // Просто обновляем целевую цену и ждём
+                            return;
+                        }
+                    } 
+                    
+                    if (!repricePending_) {
                         repricePending_ = true;
                         repriceTargetPrice_ = targetPrice;
+                        repriceSentTime_ = chrono::steady_clock::now(); // Запускаем таймер
                         cancelClOrdID_ = "CXL_" + to_string(++cancelCounter_);
 
                         cancelClOrdID = cancelClOrdID_;
@@ -644,9 +521,9 @@ private:
 
                         ostringstream event;
                         event << fixed << setprecision(4)
-                              << "[REPRICE] Чужой ask: " << directCnyBynAsk
-                              << " | Переставляем: " << activeOrderPrice
-                              << " -> " << targetPrice;
+                              << "[SEND_CXL] Чужой ask: " << directCnyBynAsk
+                              << " | Отправляем отмену: " << activeOrderPrice
+                              << " -> цель " << targetPrice;
                         lastEvent_ = event.str();
                         lastEventProfit_ = false;
                         lastEventError_ = false;
@@ -655,23 +532,13 @@ private:
                 return;
             }
 
-            if (repricePending_) {
-                return;
-            }
+            if (repricePending_) return;
 
-            if (!arbitrageFound || arbitrageEpisodeUsed_) {
-                return;
-            }
+            if (!arbitrageFound || arbitrageEpisodeUsed_) return;
 
-            // Продаём на 1 пункт лучше лучшего чужого предложения.
-            const double orderPrice =
-                roundToPoint(directCnyBynAsk - CNY_BYN_POINT);
+            const double orderPrice = roundToPoint(directCnyBynAsk - CNY_BYN_POINT);
 
-            // Защита от некорректных данных: цена должна остаться
-            // положительной и действительно лучше лучшего ask.
-            if (!(orderPrice > 0.0) || !(orderPrice < directCnyBynAsk)) {
-                return;
-            }
+            if (!(orderPrice > 0.0) || !(orderPrice < directCnyBynAsk)) return;
 
             newClOrdID = "ARB_" + to_string(++orderCounter_);
             newOrderPrice = orderPrice;
@@ -703,9 +570,6 @@ private:
         }
     }
 
-    // ============================================================
-    // Отправка новой заявки на продажу CNY/BYN
-    // ============================================================
     void sendNewOrder(const string& clOrdID, double price, double quantity) {
         try {
             FIX44::NewOrderSingle order(
@@ -733,10 +597,6 @@ private:
         }
     }
 
-    // ============================================================
-    // Отправка запроса отмены для перестановки заявки.
-    // Поиск на стороне симулятора идёт по OrigClOrdID.
-    // ============================================================
     void sendOrderCancelRequest(const string& cancelClOrdID,
                                 const string& origClOrdID,
                                 double quantity) {
@@ -756,8 +616,6 @@ private:
         } catch (...) {
             lock_guard<mutex> lock(stateMutex_);
             if (activeClOrdID == origClOrdID) {
-                // Отмена не ушла — заявка остаётся в стакане по старой
-                // цене, а следующее обновление рынка повторит попытку.
                 clearRepriceLocked();
                 lastEvent_ = "Не удалось отправить отмену для перестановки";
                 lastEventProfit_ = false;
@@ -767,15 +625,9 @@ private:
     }
 
     MarketState* stateForSymbol(const string& symbol) {
-        if (symbol == "CNY/BYN") {
-            return &cnByn;
-        }
-        if (symbol == "RUB/BYN") {
-            return &rubByn;
-        }
-        if (symbol == "CNY/RUB") {
-            return &cnyRub;
-        }
+        if (symbol == "CNY/BYN") return &cnByn;
+        if (symbol == "RUB/BYN") return &rubByn;
+        if (symbol == "CNY/RUB") return &cnyRub;
         return NULL;
     }
 
@@ -794,29 +646,20 @@ private:
         clearRepriceLocked();
     }
 
-    // Сброс незавершённой перестановки: отмена уже не нужна либо
-    // заявка перестала существовать по другой причине.
     void clearRepriceLocked() {
         repricePending_ = false;
         cancelClOrdID_.clear();
         repriceTargetPrice_ = 0.0;
     }
 
-    // Проверка активной заявки на продажу. Вызывается только под stateMutex_.
     bool hasActiveSellOrderLocked() const {
         return !activeClOrdID.empty() && activeSide == FIX::Side_SELL;
     }
 
-    // Арбитражный эпизод — это непрерывный период, когда условие
-    // арбитража выполнено. Внутри эпизода выставляется только одна
-    // заявка, поэтому стакан не заполняется лишними заявками.
     void resetArbitrageEpisodeLocked() {
         arbitrageEpisodeUsed_ = false;
     }
 
-    // ============================================================
-    // Состояние
-    // ============================================================
     MarketState cnByn;
     MarketState rubByn;
     MarketState cnyRub;
@@ -830,12 +673,11 @@ private:
     bool arbitrageEpisodeUsed_ = false;
     int orderCounter_ = 0;
 
-    // Перестановка заявки: пока отмена не подтверждена, новая заявка
-    // не выставляется, иначе в стакане окажутся две живые заявки.
     bool repricePending_ = false;
     string cancelClOrdID_;
     double repriceTargetPrice_ = 0.0;
     int cancelCounter_ = 0;
+    chrono::steady_clock::time_point repriceSentTime_; // === ИСПРАВЛЕНИЕ 2: Таймер ===
 
     string lastEvent_;
     bool lastEventProfit_ = false;
@@ -847,9 +689,6 @@ private:
     atomic<bool> autoTradingEnabled_;
 };
 
-// ============================================================
-// Отрисовка интерфейса
-// ============================================================
 void ArbitrageBot::displayStatus() {
     MarketState cn;
     MarketState rub;
@@ -891,18 +730,13 @@ void ArbitrageBot::displayStatus() {
     }
 
     const bool syntheticValid = rub.isValid && cny.isValid;
-    const double syntheticCnyBynAsk = syntheticValid
-        ? cny.bestAsk * rub.bestAsk
-        : 0.0;
+    const double syntheticCnyBynAsk = syntheticValid ? cny.bestAsk * rub.bestAsk : 0.0;
 
     const bool spreadValid = syntheticValid && cn.isValid;
-    const double arbitrageSpread = spreadValid
-        ? cn.bestAsk - syntheticCnyBynAsk
-        : 0.0;
+    const double arbitrageSpread = spreadValid ? cn.bestAsk - syntheticCnyBynAsk : 0.0;
 
     const bool allValid = cn.isValid && rub.isValid && cny.isValid;
-    const bool arbitrageFound = allValid &&
-        (arbitrageSpread > ARBITRAGE_THRESHOLD);
+    const bool arbitrageFound = allValid && (arbitrageSpread > ARBITRAGE_THRESHOLD);
 
     string status;
     const char* statusColor = COLOR_CYAN;
@@ -1054,9 +888,6 @@ void ArbitrageBot::displayStatus() {
     cout << CLEAR_SCREEN << frame.str() << flush;
 }
 
-// ============================================================
-// Точка входа
-// ============================================================
 int main() {
     std::signal(SIGINT, handleStopSignal);
     std::signal(SIGTERM, handleStopSignal);
@@ -1070,7 +901,6 @@ int main() {
 
         initiator.start();
 
-        // Одиночные клавиши (q, p) должны читаться без Enter.
         TerminalRawMode terminalMode;
 
         chrono::steady_clock::time_point lastRender =
@@ -1108,7 +938,6 @@ int main() {
 
         initiator.stop();
     } catch (...) {
-        // Чистый вывод: никаких сообщений об ошибках в терминал.
         return 1;
     }
 
