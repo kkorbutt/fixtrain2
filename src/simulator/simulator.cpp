@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#include <exception>
 #include <iomanip>
 #include <iostream>
 #include <map>
@@ -850,6 +851,11 @@ public:
         message.getHeader().getField(msgType);
         const string type = msgType.getString();
 
+        // === АГРЕССИВНОЕ ЛОГИРОВАНИЕ ===
+        // MarketDataRequest (V) приходит только при подписке, поэтому
+        // логируем все входящие прикладные сообщения.
+        std::cerr << "[SIM] Получено сообщение MsgType=" << type << std::endl;
+
         if (type == "V") {
             handleMarketDataRequest(message, sessionID);
         } else if (type == "D") {
@@ -857,6 +863,7 @@ public:
         } else if (type == "F") {
             handleOrderCancelRequest(message, sessionID);
         } else {
+            std::cerr << "[SIM] Неподдерживаемый тип сообщения: " << type << std::endl;
             throw FIX::UnsupportedMessageType();
         }
     }
@@ -1495,9 +1502,6 @@ private:
     // Обработка запроса отмены.
     // Поиск строго по OrigClOrdID, как требует FIX-логика отмены.
     // ============================================================
-        // ============================================================
-    // Обработка запроса отмены.
-    // ============================================================
     void handleOrderCancelRequest(const FIX::Message& msg, const FIX::SessionID& sid) {
         FIX::OrigClOrdID origClOrdId;
         FIX::ClOrdID clOrdId;
@@ -1510,18 +1514,36 @@ private:
             msg.getField(clOrdId);
             msg.getField(symbol);
             msg.getField(side);
-        } catch (...) {
-            return; // Игнорируем некорректные запросы
+        } catch (const std::exception& e) {
+            std::cerr << "[SIM] OrderCancelRequest без обязательных полей: "
+                      << e.what() << std::endl;
+            return;
         }
 
         const string origId = origClOrdId.getString();
+        const string cancelId = clOrdId.getString();
+
+        std::cerr << "[SIM] Получение OrderCancelRequest:"
+                  << " OrigClOrdID(41)=" << origId
+                  << " ClOrdID(11)=" << cancelId
+                  << " Symbol=" << symbol.getString()
+                  << " Side=" << side.getString() << std::endl;
+
         ActiveOrder order;
         bool found = false;
+        string failReason;
 
         {
             lock_guard<mutex> lock(ordersMutex_);
+            std::cerr << "[SIM] Попытка найти ордер в activeOrders_ по OrigClOrdID="
+                      << origId << std::endl;
+
             map<string, ActiveOrder>::iterator it = activeOrders_.find(origId);
-            if (it != activeOrders_.end() && it->second.state == ActiveOrder::ACTIVE) {
+            if (it == activeOrders_.end()) {
+                failReason = "ордер с таким OrigClOrdID отсутствует";
+            } else if (it->second.state != ActiveOrder::ACTIVE) {
+                failReason = "ордер найден, но состояние уже " + stateName(it->second.state);
+            } else {
                 order = it->second;
                 it->second.state = ActiveOrder::CANCELED;
                 it->second.updated = chrono::steady_clock::now();
@@ -1530,12 +1552,20 @@ private:
         }
 
         if (found) {
+            std::cerr << "[SIM] Результат поиска: НАЙДЕН, состояние -> CANCELED."
+                      << " Отправляем ExecutionReport (ExecType=4, OrdStatus=4)"
+                      << " ClOrdID=" << cancelId
+                      << " OrigClOrdID=" << origId << std::endl;
+
             try {
                 FIX44::ExecutionReport report;
-                report.set(FIX::OrderID("ORD_CXL_" + origId));
-                report.set(clOrdId); // Новый ClOrdID из запроса на отмену
-                report.set(FIX::OrigClOrdID(origId)); // Оригинальный ClOrdID, который ищет клиент
+                report.set(FIX::OrderID("ORD_" + origId));
+                // ClOrdID — идентификатор самого запроса на отмену.
+                report.set(FIX::ClOrdID(cancelId));
+                // OrigClOrdID — идентификатор исходного ордера.
+                report.set(FIX::OrigClOrdID(origId));
                 report.set(FIX::ExecID("CXL_EXEC_" + to_string(++execCounter_)));
+                // FIX 4.4: ExecType=CANCELED ('4') и OrdStatus=CANCELED ('4').
                 report.set(FIX::ExecType(FIX::ExecType_CANCELED));
                 report.set(FIX::OrdStatus(FIX::OrdStatus_CANCELED));
                 report.set(order.symbol);
@@ -1546,10 +1576,23 @@ private:
                 report.set(FIX::AvgPx(0.0));
 
                 FIX::Session::sendToTarget(report, sid);
+
+                std::cerr << "[SIM] ExecutionReport отправлен: ClOrdID=" << cancelId
+                          << " OrigClOrdID=" << origId
+                          << " ExecType=4 OrdStatus=4" << std::endl;
+            } catch (const std::exception& e) {
+                std::cerr << "[SIM] ОШИБКА отправки ExecutionReport: "
+                          << e.what() << std::endl;
             } catch (...) {
-                // Игнорируем ошибки отправки
+                std::cerr << "[SIM] ОШИБКА отправки ExecutionReport: неизвестное исключение"
+                          << std::endl;
             }
         } else {
+            std::cerr << "[SIM] Результат поиска: НЕ НАЙДЕН (" << failReason
+                      << "). Отправляем OrderCancelReject (CxlRejReason=1)"
+                      << " ClOrdID=" << cancelId
+                      << " OrigClOrdID=" << origId << std::endl;
+
             try {
                 FIX44::OrderCancelReject reject(
                     FIX::OrderID("NONE"),
@@ -1562,13 +1605,31 @@ private:
                 reject.set(FIX::Text("Order not found or already filled"));
 
                 FIX::Session::sendToTarget(reject, sid);
+
+                std::cerr << "[SIM] OrderCancelReject отправлен: ClOrdID=" << cancelId
+                          << " OrigClOrdID=" << origId << std::endl;
+            } catch (const std::exception& e) {
+                std::cerr << "[SIM] ОШИБКА отправки OrderCancelReject: "
+                          << e.what() << std::endl;
             } catch (...) {
-                // Игнорируем ошибки отправки
+                std::cerr << "[SIM] ОШИБКА отправки OrderCancelReject: неизвестное исключение"
+                          << std::endl;
             }
         }
 
         renderConsole();
     }
+
+    static string stateName(ActiveOrder::State state) {
+        switch (state) {
+            case ActiveOrder::ACTIVE:   return "ACTIVE";
+            case ActiveOrder::FILLED:   return "FILLED";
+            case ActiveOrder::CANCELED: return "CANCELED";
+            case ActiveOrder::REJECTED: return "REJECTED";
+            default:                    return "UNKNOWN";
+        }
+    }
+
     // ============================================================
     // Отправка отчёта об исполнении
     // ============================================================

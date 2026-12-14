@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#include <exception>
 #include <iomanip>
 #include <iostream>
 #include <mutex>
@@ -103,6 +104,13 @@ const char* const COLOR_BOLD   = "\033[1m";
 const double ARBITRAGE_THRESHOLD = 0.0001;
 const double ORDER_QUANTITY = 1000000.0;
 const double CNY_BYN_POINT = 0.0001;
+
+// Сколько ждём подтверждения отмены, прежде чем отправить запрос заново.
+#ifndef BOT_REPRICE_TIMEOUT_MS
+#define BOT_REPRICE_TIMEOUT_MS 1000
+#endif
+
+const int REPRICE_TIMEOUT_MS = BOT_REPRICE_TIMEOUT_MS;
 
 double roundToPoint(double price) {
     return round(price / CNY_BYN_POINT) * CNY_BYN_POINT;
@@ -204,6 +212,13 @@ public:
         message.getHeader().getField(msgType);
         const string type = msgType.getString();
 
+        // === АГРЕССИВНОЕ ЛОГИРОВАНИЕ ===
+        // Рыночные данные (W) идут потоком и уже видны в интерфейсе,
+        // поэтому логируем только события, относящиеся к заявкам.
+        if (type != "W") {
+            std::cerr << "[CLIENT] Получено сообщение MsgType=" << type << std::endl;
+        }
+
         if (type == "W") {
             parseMarketData(message);
         } else if (type == "8") {
@@ -211,6 +226,14 @@ public:
         } else if (type == "9") {
             parseOrderCancelReject(message);
         } else if (type == "Y" || type == "3" || type == "j") {
+            string rejectText;
+            if (message.isSetField(FIX::FIELD::Text)) {
+                FIX::Text text;
+                message.getField(text);
+                rejectText = text.getString();
+            }
+            std::cerr << "[CLIENT] Сервер отклонил запрос (MsgType=" << type
+                      << "). Text=" << rejectText << std::endl;
             lock_guard<mutex> lock(stateMutex_);
             lastEvent_ = "Запрос отклонён сервером";
             lastEventProfit_ = false;
@@ -314,6 +337,34 @@ private:
         FIX::ExecType execType;
         msg.getField(execType);
 
+        // === Читаем ключевые теги до любых проверок ===
+        string msgClOrdID;
+        string msgOrigClOrdID;
+        string msgOrdStatus = "<нет>";
+
+        if (msg.isSetField(FIX::FIELD::ClOrdID)) {
+            FIX::ClOrdID clOrdID;
+            msg.getField(clOrdID);
+            msgClOrdID = clOrdID.getString();
+        }
+        if (msg.isSetField(FIX::FIELD::OrigClOrdID)) {
+            FIX::OrigClOrdID origClOrdID;
+            msg.getField(origClOrdID);
+            msgOrigClOrdID = origClOrdID.getString();
+        }
+        if (msg.isSetField(FIX::FIELD::OrdStatus)) {
+            FIX::OrdStatus ordStatus;
+            msg.getField(ordStatus);
+            msgOrdStatus = ordStatus.getString();
+        }
+
+        // === АГРЕССИВНОЕ ЛОГИРОВАНИЕ: любой ExecutionReport ===
+        std::cerr << "[CLIENT] Получен ExecutionReport:"
+                  << " ClOrdID(11)=" << msgClOrdID
+                  << " OrigClOrdID(41)=" << msgOrigClOrdID
+                  << " ExecType(150)=" << execType.getString()
+                  << " OrdStatus(39)=" << msgOrdStatus << std::endl;
+
         bool isFill = (execType == FIX::ExecType_FILL) || (execType == FIX::ExecType_TRADE);
         bool isRejected = (execType == FIX::ExecType_REJECTED);
         bool isCanceled = (execType == FIX::ExecType_CANCELED);
@@ -335,33 +386,25 @@ private:
             hasLeavesQty = true;
         }
 
-        // === ИСПРАВЛЕНИЕ 1: Надёжное сопоставление ордеров ===
-        string msgClOrdID = "";
-        string msgOrigClOrdID = "";
-
-        if (msg.isSetField(FIX::FIELD::ClOrdID)) {
-            FIX::ClOrdID clOrdID;
-            msg.getField(clOrdID);
-            msgClOrdID = clOrdID.getString();
-        }
-        if (msg.isSetField(FIX::FIELD::OrigClOrdID)) {
-            FIX::OrigClOrdID origClOrdID;
-            msg.getField(origClOrdID);
-            msgOrigClOrdID = origClOrdID.getString();
-        }
-
         string replaceClOrdID;
         double replacePrice = 0.0;
         double replaceQty = 0.0;
 
         {
             lock_guard<mutex> lock(stateMutex_);
-            
-            // Проверяем, относится ли сообщение к нашему активному ордеру
-            bool isOurOrder = !activeClOrdID.empty() && 
-                              (msgClOrdID == activeClOrdID || msgOrigClOrdID == activeClOrdID);
+
+            // === ИСПРАВЛЕНИЕ: надёжное сопоставление ордеров ===
+            // Ответ на отмену приходит с ClOrdID = ID запроса на отмену,
+            // а OrigClOrdID = ID исходного ордера. Поэтому проверяем оба тега.
+            const bool isOurOrder = !activeClOrdID.empty() &&
+                                    (msgClOrdID == activeClOrdID ||
+                                     msgOrigClOrdID == activeClOrdID);
 
             if (!isOurOrder) {
+                std::cerr << "[CLIENT] ExecutionReport не относится к активному ордеру"
+                          << " (activeClOrdID='"
+                          << (activeClOrdID.empty() ? "<пусто>" : activeClOrdID)
+                          << "')" << std::endl;
                 return;
             }
 
@@ -395,49 +438,62 @@ private:
                 lastEventError_ = false;
                 clearActiveOrderLocked();
             } else if (isCanceled) {
-                if (repricePending_) {
-                    const double targetPrice = cnByn.isValid ? roundToPoint(cnByn.bestAsk - CNY_BYN_POINT) : 0.0;
-                    const double quantity = (activeOrderQty > 0.0) ? activeOrderQty : ORDER_QUANTITY;
+                // === ИСПРАВЛЕНИЕ: отмена ОБЯЗАНА снимать блокировку перестановки ===
+                const bool wasRepricePending = repricePending_;
+                const double quantity = (activeOrderQty > 0.0) ? activeOrderQty : ORDER_QUANTITY;
+                const double syntheticBuyPrice = activeSyntheticAsk;
+                const double targetPrice = cnByn.isValid
+                    ? roundToPoint(cnByn.bestAsk - CNY_BYN_POINT)
+                    : 0.0;
 
-                    if (autoTradingEnabled_.load() && targetPrice > 0.0) {
-                        const double syntheticBuyPrice = activeSyntheticAsk;
+                // Сбрасывает activeClOrdID и repricePending_ (через clearRepriceLocked)
+                clearActiveOrderLocked();
 
-                        replaceClOrdID = "ARB_" + to_string(++orderCounter_);
-                        replacePrice = targetPrice;
-                        replaceQty = quantity;
+                std::cerr << "[CLIENT] Отмена подтверждена (ExecType=4):"
+                          << " OrigClOrdID=" << msgOrigClOrdID
+                          << " ClOrdID=" << msgClOrdID
+                          << " repricePending был=" << (wasRepricePending ? "true" : "false")
+                          << ", сейчас false" << std::endl;
 
-                        clearActiveOrderLocked(); // Сбрасывает repricePending_
+                if (wasRepricePending &&
+                    autoTradingEnabled_.load() &&
+                    targetPrice > 0.0) {
+                    // Переставляем ордер на актуальную цену.
+                    replaceClOrdID = "ARB_" + to_string(++orderCounter_);
+                    replacePrice = targetPrice;
+                    replaceQty = quantity;
 
-                        activeClOrdID = replaceClOrdID;
-                        activeSide = FIX::Side_SELL;
-                        activeOrderPrice = replacePrice;
-                        activeOrderQty = replaceQty;
-                        activeSyntheticAsk = syntheticBuyPrice;
-                        activeDirectAsk = cnByn.bestAsk;
-                        arbitrageEpisodeUsed_ = true;
+                    activeClOrdID = replaceClOrdID;
+                    activeSide = FIX::Side_SELL;
+                    activeOrderPrice = replacePrice;
+                    activeOrderQty = replaceQty;
+                    activeSyntheticAsk = syntheticBuyPrice;
+                    activeDirectAsk = cnByn.bestAsk;
+                    arbitrageEpisodeUsed_ = true;
 
-                        ostringstream event;
-                        event << fixed << setprecision(4)
-                              << "[REPRICE_OK] Отмена подтверждена. Выставляем SELL "
-                              << formatQuantity(replaceQty) << " CNY/BYN @ " << replacePrice;
-                        lastEvent_ = event.str();
-                        lastEventProfit_ = false;
-                        lastEventError_ = false;
-                    } else {
-                        clearActiveOrderLocked();
-                        resetArbitrageEpisodeLocked();
-                        lastEvent_ = autoTradingEnabled_.load() ? "Перестановка отменена: нет данных стакана" : "Перестановка отменена: автоторговля на паузе";
-                        lastEventProfit_ = false;
-                        lastEventError_ = true;
-                    }
+                    ostringstream event;
+                    event << fixed << setprecision(4)
+                          << "[REPRICE_OK] Отмена подтверждена. Выставляем SELL "
+                          << formatQuantity(replaceQty) << " CNY/BYN @ " << replacePrice;
+                    lastEvent_ = event.str();
+                    lastEventProfit_ = false;
+                    lastEventError_ = false;
+                } else if (wasRepricePending) {
+                    resetArbitrageEpisodeLocked();
+                    lastEvent_ = autoTradingEnabled_.load()
+                        ? "Перестановка отменена: нет данных стакана"
+                        : "Перестановка отменена: автоторговля на паузе";
+                    lastEventProfit_ = false;
+                    lastEventError_ = true;
                 } else {
+                    resetArbitrageEpisodeLocked();
                     lastEvent_ = "Арбитражный ордер отменён";
                     lastEventProfit_ = false;
                     lastEventError_ = true;
-                    clearActiveOrderLocked();
-                    resetArbitrageEpisodeLocked();
                 }
             } else if (isRejected) {
+                std::cerr << "[CLIENT] Ордер отклонён сервером: ClOrdID="
+                          << msgClOrdID << std::endl;
                 lastEvent_ = "Арбитражный ордер отклонён сервером";
                 lastEventProfit_ = false;
                 lastEventError_ = true;
@@ -452,13 +508,50 @@ private:
     }
 
     void parseOrderCancelReject(const FIX::Message& msg) {
-        if (!msg.isSetField(FIX::FIELD::OrigClOrdID)) return;
+        string clOrdIDText;
+        string origClOrdIDText;
+        string rejectText;
 
-        FIX::OrigClOrdID origClOrdID;
-        msg.getField(origClOrdID);
+        if (msg.isSetField(FIX::FIELD::ClOrdID)) {
+            FIX::ClOrdID value;
+            msg.getField(value);
+            clOrdIDText = value.getString();
+        }
+        if (msg.isSetField(FIX::FIELD::OrigClOrdID)) {
+            FIX::OrigClOrdID value;
+            msg.getField(value);
+            origClOrdIDText = value.getString();
+        }
+        if (msg.isSetField(FIX::FIELD::Text)) {
+            FIX::Text value;
+            msg.getField(value);
+            rejectText = value.getString();
+        }
+
+        std::cerr << "[CLIENT] Получен OrderCancelReject:"
+                  << " ClOrdID(11)=" << clOrdIDText
+                  << " OrigClOrdID(41)=" << origClOrdIDText
+                  << " Text=" << rejectText << std::endl;
 
         lock_guard<mutex> lock(stateMutex_);
-        if (origClOrdID.getString() != activeClOrdID) return;
+
+        const bool matchesActiveOrder =
+            !activeClOrdID.empty() &&
+            (origClOrdIDText == activeClOrdID || clOrdIDText == activeClOrdID);
+        const bool matchesPendingCancel =
+            repricePending_ && !cancelClOrdID_.empty() &&
+            (clOrdIDText == cancelClOrdID_ || origClOrdIDText == cancelClOrdID_);
+
+        if (!matchesActiveOrder && !matchesPendingCancel) {
+            std::cerr << "[CLIENT] OrderCancelReject не относится к активному ордеру"
+                      << " (activeClOrdID='"
+                      << (activeClOrdID.empty() ? "<пусто>" : activeClOrdID)
+                      << "')" << std::endl;
+            return;
+        }
+
+        std::cerr << "[CLIENT] Отмена отклонена биржей, сбрасываем активный ордер"
+                  << " и флаг перестановки" << std::endl;
 
         lastEvent_ = repricePending_ ? "Отмена заявки для перестановки отклонена" : "Отмена арбитражного ордера отклонена";
         lastEventProfit_ = false;
@@ -493,75 +586,92 @@ private:
             if (hasActiveSellOrderLocked()) {
                 const double targetPrice = roundToPoint(directCnyBynAsk - CNY_BYN_POINT);
 
-                if (targetPrice > 0.0 && !samePrice(targetPrice, activeOrderPrice)) {
-                    if (repricePending_) {
-                        // === ИСПРАВЛЕНИЕ 2: Таймаут-защита от зависания ===
-                        auto now = chrono::steady_clock::now();
-                        if (now - repriceSentTime_ > chrono::milliseconds(2000)) {
-                            clearRepriceLocked(); // Сбрасываем флаг, чтобы на следующем тике отправить отмену снова
-                            lastEvent_ = "[TIMEOUT] Симулятор не ответил на отмену. Повторная попытка...";
-                            lastEventProfit_ = false;
-                            lastEventError_ = true;
-                            // Код провалится ниже и отправит новый запрос на отмену
-                        } else {
-                            repriceTargetPrice_ = targetPrice; // Просто обновляем целевую цену и ждём
-                            return;
-                        }
-                    } 
-                    
-                    if (!repricePending_) {
-                        repricePending_ = true;
+                // === ИСПРАВЛЕНИЕ: таймаут-защита от зависания ===
+                // Проверяется всегда, пока взведён repricePending_, даже если
+                // цена уже вернулась к текущей: иначе флаг мог бы зависнуть.
+                if (repricePending_) {
+                    const chrono::steady_clock::time_point now = chrono::steady_clock::now();
+                    const chrono::milliseconds elapsed =
+                        chrono::duration_cast<chrono::milliseconds>(now - repriceSentTime_);
+
+                    if (elapsed <= chrono::milliseconds(REPRICE_TIMEOUT_MS)) {
+                        // Ещё ждём подтверждения — только обновляем цель.
                         repriceTargetPrice_ = targetPrice;
-                        repriceSentTime_ = chrono::steady_clock::now(); // Запускаем таймер
-                        cancelClOrdID_ = "CXL_" + to_string(++cancelCounter_);
-
-                        cancelClOrdID = cancelClOrdID_;
-                        cancelOrigClOrdID = activeClOrdID;
-                        cancelQty = activeOrderQty;
-
-                        ostringstream event;
-                        event << fixed << setprecision(4)
-                              << "[SEND_CXL] Чужой ask: " << directCnyBynAsk
-                              << " | Отправляем отмену: " << activeOrderPrice
-                              << " -> цель " << targetPrice;
-                        lastEvent_ = event.str();
-                        lastEventProfit_ = false;
-                        lastEventError_ = false;
+                        return;
                     }
+
+                    std::cerr << "[CLIENT] ТАЙМАУТ отмены: за " << REPRICE_TIMEOUT_MS
+                              << " мс не получен ExecutionReport/OrderCancelReject для"
+                              << " OrigClOrdID=" << activeClOrdID
+                              << " ClOrdID=" << cancelClOrdID_
+                              << " (прошло " << elapsed.count() << " мс)."
+                              << " Повторная попытка." << std::endl;
+
+                    // Разрываем цикл ожидания: сбрасываем repricePending_,
+                    // чтобы ниже отправить OrderCancelRequest заново.
+                    clearRepriceLocked();
+
+                    lastEvent_ = "[CLIENT] ТАЙМАУТ отмены: повторная попытка";
+                    lastEventProfit_ = false;
+                    lastEventError_ = true;
                 }
-                return;
+
+                if (!(targetPrice > 0.0) || samePrice(targetPrice, activeOrderPrice)) {
+                    return;
+                }
+
+                repricePending_ = true;
+                repriceTargetPrice_ = targetPrice;
+                repriceSentTime_ = chrono::steady_clock::now();
+                cancelClOrdID_ = "CXL_" + to_string(++cancelCounter_);
+
+                cancelClOrdID = cancelClOrdID_;
+                cancelOrigClOrdID = activeClOrdID;
+                cancelQty = activeOrderQty;
+
+                ostringstream event;
+                event << fixed << setprecision(4)
+                      << "[SEND_CXL] Чужой ask: " << directCnyBynAsk
+                      << " | Отправляем отмену: " << activeOrderPrice
+                      << " -> цель " << targetPrice;
+                lastEvent_ = event.str();
+                lastEventProfit_ = false;
+                lastEventError_ = false;
+            } else {
+                if (repricePending_) return;
+
+                if (!arbitrageFound || arbitrageEpisodeUsed_) return;
+
+                const double orderPrice = roundToPoint(directCnyBynAsk - CNY_BYN_POINT);
+
+                if (!(orderPrice > 0.0) || !(orderPrice < directCnyBynAsk)) return;
+
+                newClOrdID = "ARB_" + to_string(++orderCounter_);
+                newOrderPrice = orderPrice;
+
+                activeClOrdID = newClOrdID;
+                activeSide = FIX::Side_SELL;
+                activeOrderPrice = orderPrice;
+                activeOrderQty = ORDER_QUANTITY;
+                activeSyntheticAsk = syntheticCnyBynAsk;
+                activeDirectAsk = directCnyBynAsk;
+                arbitrageEpisodeUsed_ = true;
+
+                ostringstream event;
+                event << fixed << setprecision(5)
+                      << "[ARB] Синтетический ask: " << syntheticCnyBynAsk
+                      << " | Прямой ask: " << directCnyBynAsk
+                      << " | Спред: " << arbitrageSpread
+                      << " | SELL CNY/BYN @ " << orderPrice;
+                lastEvent_ = event.str();
+                lastEventProfit_ = false;
+                lastEventError_ = false;
             }
-
-            if (repricePending_) return;
-
-            if (!arbitrageFound || arbitrageEpisodeUsed_) return;
-
-            const double orderPrice = roundToPoint(directCnyBynAsk - CNY_BYN_POINT);
-
-            if (!(orderPrice > 0.0) || !(orderPrice < directCnyBynAsk)) return;
-
-            newClOrdID = "ARB_" + to_string(++orderCounter_);
-            newOrderPrice = orderPrice;
-
-            activeClOrdID = newClOrdID;
-            activeSide = FIX::Side_SELL;
-            activeOrderPrice = orderPrice;
-            activeOrderQty = ORDER_QUANTITY;
-            activeSyntheticAsk = syntheticCnyBynAsk;
-            activeDirectAsk = directCnyBynAsk;
-            arbitrageEpisodeUsed_ = true;
-
-            ostringstream event;
-            event << fixed << setprecision(5)
-                  << "[ARB] Синтетический ask: " << syntheticCnyBynAsk
-                  << " | Прямой ask: " << directCnyBynAsk
-                  << " | Спред: " << arbitrageSpread
-                  << " | SELL CNY/BYN @ " << orderPrice;
-            lastEvent_ = event.str();
-            lastEventProfit_ = false;
-            lastEventError_ = false;
         }
 
+        // Отправка выполняется ВНЕ блокировки stateMutex_ и, что важно,
+        // вне ветки hasActiveSellOrderLocked(), иначе запрос отмены
+        // никогда не покидал бы клиент.
         if (!cancelClOrdID.empty()) {
             sendOrderCancelRequest(cancelClOrdID, cancelOrigClOrdID, cancelQty);
         }
@@ -572,6 +682,11 @@ private:
 
     void sendNewOrder(const string& clOrdID, double price, double quantity) {
         try {
+            std::cerr << "[CLIENT] Отправка NewOrderSingle: ClOrdID=" << clOrdID
+                      << " Symbol=CNY/BYN Side=SELL"
+                      << " Qty=" << formatQuantity(quantity)
+                      << " Price=" << formatPrice(price, 4) << std::endl;
+
             FIX44::NewOrderSingle order(
                 FIX::ClOrdID(clOrdID),
                 FIX::Side(FIX::Side_SELL),
@@ -585,7 +700,20 @@ private:
             order.set(FIX::HandlInst('1'));
 
             FIX::Session::sendToTarget(order, currentSessionID_);
+        } catch (const std::exception& e) {
+            std::cerr << "[CLIENT] ОШИБКА отправки NewOrderSingle: "
+                      << e.what() << std::endl;
+            lock_guard<mutex> lock(stateMutex_);
+            if (activeClOrdID == clOrdID) {
+                clearActiveOrderLocked();
+                resetArbitrageEpisodeLocked();
+                lastEvent_ = "Не удалось выставить арбитражный ордер";
+                lastEventProfit_ = false;
+                lastEventError_ = true;
+            }
         } catch (...) {
+            std::cerr << "[CLIENT] ОШИБКА отправки NewOrderSingle: неизвестное исключение"
+                      << std::endl;
             lock_guard<mutex> lock(stateMutex_);
             if (activeClOrdID == clOrdID) {
                 clearActiveOrderLocked();
@@ -601,6 +729,12 @@ private:
                                 const string& origClOrdID,
                                 double quantity) {
         try {
+            std::cerr << "[CLIENT] Отправка OrderCancelRequest"
+                      << " OrigClOrdID=" << origClOrdID
+                      << " ClOrdID=" << cancelClOrdID
+                      << " Symbol=CNY/BYN Side=SELL"
+                      << " Qty=" << formatQuantity(quantity) << std::endl;
+
             FIX44::OrderCancelRequest request(
                 FIX::OrigClOrdID(origClOrdID),
                 FIX::ClOrdID(cancelClOrdID),
@@ -613,7 +747,22 @@ private:
             }
 
             FIX::Session::sendToTarget(request, currentSessionID_);
+
+            std::cerr << "[CLIENT] OrderCancelRequest передан в сессию: ClOrdID="
+                      << cancelClOrdID << std::endl;
+        } catch (const std::exception& e) {
+            std::cerr << "[CLIENT] ОШИБКА отправки OrderCancelRequest: "
+                      << e.what() << std::endl;
+            lock_guard<mutex> lock(stateMutex_);
+            if (activeClOrdID == origClOrdID) {
+                clearRepriceLocked();
+                lastEvent_ = "Не удалось отправить отмену для перестановки";
+                lastEventProfit_ = false;
+                lastEventError_ = true;
+            }
         } catch (...) {
+            std::cerr << "[CLIENT] ОШИБКА отправки OrderCancelRequest: неизвестное исключение"
+                      << std::endl;
             lock_guard<mutex> lock(stateMutex_);
             if (activeClOrdID == origClOrdID) {
                 clearRepriceLocked();
@@ -650,6 +799,8 @@ private:
         repricePending_ = false;
         cancelClOrdID_.clear();
         repriceTargetPrice_ = 0.0;
+        // Таймер обнуляем: при следующей перестановке он будет взведён заново.
+        repriceSentTime_ = chrono::steady_clock::time_point();
     }
 
     bool hasActiveSellOrderLocked() const {
